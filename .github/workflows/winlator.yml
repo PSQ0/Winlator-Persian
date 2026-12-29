@@ -1,0 +1,51 @@
+name: Winlator FA Test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator-app
+          ref: 6179f856dc9b16f6c632e4d9ca2691180af0d181
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;24.0.8215888' 'cmake;3.22.1'
+      - name: Separate test package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(file, old, new):
+              p = Path(file)
+              s = p.read_text()
+              assert old in s, file
+              p.write_text(s.replace(old,new))
+          patch('app/build.gradle', "applicationId 'com.winlator'", "applicationId 'com.winlator.fatest'")
+          patch('app/src/main/AndroidManifest.xml','com.winlator.FileProvider','${applicationId}.FileProvider')
+          for p in Path('app/src/main/java').rglob('*.java'):
+              if '"com.winlator.FileProvider"' in p.read_text():
+                  patch(p,'"com.winlator.FileProvider"','"com.winlator.fatest.FileProvider"')
+          for p in Path('app/src/main/res').glob('values*/strings.xml'):
+              if 'name="app_name">Winlator<' in p.read_text():
+                  patch(p,'name="app_name">Winlator<','name="app_name">Winlator FA Test<')
+          PY
+      - run: bash gradlew :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep "^package: name='com.winlator.fatest'" info.txt
+          cp "$apk" Winlator-FA-Test.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-FA-Test
+          path: Winlator-FA-Test.apk
+          if-no-files-found: error
