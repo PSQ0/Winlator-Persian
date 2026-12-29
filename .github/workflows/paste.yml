@@ -1,0 +1,148 @@
+name: Winlator FA Unicode Paste
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator-app
+          ref: 6179f856dc9b16f6c632e4d9ca2691180af0d181
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;24.0.8215888' 'cmake;3.22.1'
+      - name: Redirect embedded Box64 loader and library paths
+        run: |
+          file=app/src/main/assets/box64/box64-0.4.4.tzst
+          zstd -dc "$file" > /tmp/box.tar
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/box.tar')
+          b = p.read_bytes()
+          old = b'/data/data/com.winlator/'
+          new = b'/data/data/com.falatorx/'
+          assert len(old) == len(new) and b.count(old) == 2
+          assert old + b'files/rootfs/lib/ld-linux-aarch64.so.1' in b
+          p.write_bytes(b.replace(old,new))
+          PY
+          zstd -f /tmp/box.tar -o "$file"
+      - name: Redirect rootfs and container paths
+        run: |
+          python3 - <<'PY'
+          import subprocess, tarfile, io
+          from pathlib import Path
+          for name in ('rootfs','container_pattern'):
+              path = Path('app/src/main/assets') / (name+'.tzst')
+              subprocess.run(['zstd','-df',str(path),'-o','/tmp/in.tar'],check=True)
+              count=0
+              with tarfile.open('/tmp/in.tar','r:') as src, tarfile.open('/tmp/out.tar','w',format=tarfile.GNU_FORMAT) as dst:
+                  for m in src:
+                      data=src.extractfile(m).read() if m.isfile() else None
+                      hits=0
+                      for prefix in ('/data/data/', '/data/user/0/'):
+                          a,b=prefix+'com.winlator',prefix+'com.falatorx'
+                          hits+=m.linkname.count(a)
+                          m.linkname=m.linkname.replace(a,b)
+                          if data:
+                              for enc in ('ascii','utf-16le'):
+                                  old,new=a.encode(enc),b.encode(enc)
+                                  hits+=data.count(old)
+                                  data=data.replace(old,new)
+                      if hits: print(name,m.name,hits)
+                      count+=hits
+                      dst.addfile(m,io.BytesIO(data) if data is not None else None)
+              print(name,'redirects:',count)
+              if count:
+                  subprocess.run(['zstd','-T2','-15','-f','/tmp/out.tar','-o',str(path)],check=True)
+          PY
+      - name: Separate test package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(file, old, new):
+              p = Path(file)
+              s = p.read_text()
+              assert old in s, file
+              p.write_text(s.replace(old,new))
+          base = 'app/src/main/java/com/winlator/'
+          helper = base+'core/ProcessHelper.java'
+          guest = base+'xenvironment/components/GuestProgramLauncherComponent.java'
+          marker = 'private static final ArrayList<Callback<String>> debugCallbacks'
+          patch(helper, marker, '''public static final StringBuffer report = new StringBuffer();
+              public static void trace(String text) { report.append(text + "\\n"); }
+              ''' + marker)
+          patch(guest, '            extractBox64File();', '''            ProcessHelper.trace("Guest start");
+                      extractBox64File();
+                      ProcessHelper.trace("Extraction step finished");''')
+          patch(guest, 'return ProcessHelper.exec(command', '''File box = new File(rootDir, "usr/local/bin/box64");
+                  ProcessHelper.trace("Box64 bytes=" + box.length() + " executable=" + box.canExecute());
+                  ProcessHelper.trace("Wine path=" + rootFS.getWinePath());
+                  return ProcessHelper.exec(command''')
+          marker = 'java.lang.Process process = processBuilder.start();'
+          patch(helper, marker, '''trace("Starting " + processBuilder.command().get(0));
+                      ''' + marker + '''
+                      trace("Process started");''')
+          patch(helper, 'catch (Exception e) {}\n        return pid;', 'catch (Exception e) {trace(e.toString());}\n        return pid;')
+          patch(helper, 'int status = process.waitFor();', 'int status = process.waitFor(); trace("Exit=" + status);')
+          activity = base+'XServerDisplayActivity.java'
+          marker = 'Menu menu = navigationView.getMenu();'
+          patch(activity, marker, marker + r'''
+                  menu.add(Menu.NONE, 0x00fa0101, Menu.NONE, "Paste Unicode").setOnMenuItemClickListener(selected -> {
+                      ClipboardManager cm = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                      ClipData clip = cm == null ? null : cm.getPrimaryClip();
+                      CharSequence raw = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+                      String text = raw == null ? "" : raw.toString().replace("\r\n", "\n").replace('\r', '\n');
+                      if (text.isEmpty() || text.length() > 1024) {
+                          android.widget.Toast.makeText(this, text.isEmpty() ? "No clipboard text" : "Text too long (1024 max)", android.widget.Toast.LENGTH_LONG).show();
+                          return true;
+                      }
+                      drawerLayout.closeDrawers();
+                      drawerLayout.postDelayed(() -> {
+                          if (!isFinishing() && !isDestroyed() && hasWindowFocus() && xServer != null)
+                              xServer.keyboard.onKeyEvent(new android.view.KeyEvent(android.os.SystemClock.uptimeMillis(), text, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0));
+                      }, 350);
+                      return true;
+                  });''')
+          patch(activity, 'boolean enableLogs = preferences.getBoolean', 'boolean enableLogs = true || preferences.getBoolean')
+          marker = 'preloaderDialog.show(R.string.starting_up);'
+          patch(activity, marker, marker + '''
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                      if (!isFinishing() && !isDestroyed() && preloaderDialog.isShowing()) {
+                          preloaderDialog.closeOnUiThread();
+                          new android.app.AlertDialog.Builder(this).setTitle("Startup trace").setMessage((environment == null ? "No environment" : "Environment created") + "\\n" + ProcessHelper.report.toString()).setPositiveButton("OK", null).show();
+                      }
+                  }, 45000);''')
+          patch('app/build.gradle', "applicationId 'com.winlator'", "applicationId 'com.falatorx'")
+          patch('app/src/main/AndroidManifest.xml','com.winlator.FileProvider','${applicationId}.FileProvider')
+          for p in Path('app/src/main/java').rglob('*.java'):
+              if '"com.winlator.FileProvider"' in p.read_text():
+                  patch(p,'"com.winlator.FileProvider"','"com.falatorx.FileProvider"')
+          for p in Path('app/src/main/res').glob('values*/strings.xml'):
+              if 'name="app_name">Winlator<' in p.read_text():
+                  patch(p,'name="app_name">Winlator<','name="app_name">Winlator FA WineFix<')
+          PY
+      - name: Build WineFix APK with limited concurrency
+        run: |
+          printf '\nandroid { androidResources { noCompress += ["tzst"] } }\n' >> app/build.gradle
+          bash gradlew :app:assembleDebug --no-daemon --stacktrace --max-workers=2 -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep "^package: name='com.falatorx'" info.txt
+          cp "$apk" Winlator-FA-Paste.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-FA-Paste
+          path: Winlator-FA-Paste.apk
+          if-no-files-found: error
