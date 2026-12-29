@@ -1,0 +1,63 @@
+name: Winlator FA Diagnostic
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator-app
+          ref: 6179f856dc9b16f6c632e4d9ca2691180af0d181
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;24.0.8215888' 'cmake;3.22.1'
+      - name: Separate test package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(file, old, new):
+              p = Path(file)
+              s = p.read_text()
+              assert old in s, file
+              p.write_text(s.replace(old,new))
+          activity = 'app/src/main/java/com/winlator/XServerDisplayActivity.java'
+          patch(activity, 'boolean enableLogs = preferences.getBoolean', 'boolean enableLogs = true || preferences.getBoolean')
+          marker = 'preloaderDialog.show(R.string.starting_up);'
+          patch(activity, marker, marker + '''
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                      if (!isFinishing() && !isDestroyed() && preloaderDialog.isShowing()) {
+                          preloaderDialog.closeOnUiThread();
+                          android.widget.Toast.makeText(this, environment == null ? "Environment not initialized" : "Environment created; check Logs", android.widget.Toast.LENGTH_LONG).show();
+                      }
+                  }, 45000);''')
+          patch('app/build.gradle', "applicationId 'com.winlator'", "applicationId 'com.winlator.fadiag'")
+          patch('app/src/main/AndroidManifest.xml','com.winlator.FileProvider','${applicationId}.FileProvider')
+          for p in Path('app/src/main/java').rglob('*.java'):
+              if '"com.winlator.FileProvider"' in p.read_text():
+                  patch(p,'"com.winlator.FileProvider"','"com.winlator.fadiag.FileProvider"')
+          for p in Path('app/src/main/res').glob('values*/strings.xml'):
+              if 'name="app_name">Winlator<' in p.read_text():
+                  patch(p,'name="app_name">Winlator<','name="app_name">Winlator FA Diagnostic<')
+          PY
+      - run: bash gradlew :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep "^package: name='com.winlator.fadiag'" info.txt
+          cp "$apk" Winlator-FA-Diagnostic.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-FA-Diagnostic
+          path: Winlator-FA-Diagnostic.apk
+          if-no-files-found: error
