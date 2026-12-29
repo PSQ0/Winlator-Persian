@@ -61,7 +61,7 @@ jobs:
                       dst.addfile(m,io.BytesIO(data) if data is not None else None)
               print(name,'redirects:',count)
               if count:
-                  subprocess.run(['zstd','-T2','-15','-f','/tmp/out.tar','-o',str(path)],check=True)
+                  subprocess.run(['zstd','-T2','-19','-f','/tmp/out.tar','-o',str(path)],check=True)
           PY
       - name: Build Unicode clipboard writer
         run: |
