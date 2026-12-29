@@ -1,0 +1,118 @@
+name: Winlator Clipboard
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator-app
+          ref: 6179f856dc9b16f6c632e4d9ca2691180af0d181
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;24.0.8215888' 'cmake;3.22.1'
+      - name: Build Unicode clipboard writer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix
+          tee /tmp/fa.c >/dev/null <<'C'
+          #include <windows.h>
+          int WINAPI WinMain(HINSTANCE app,HINSTANCE prev,LPSTR args,int show){
+              HANDLE file=CreateFileW(L"C:\\fa-in.tmp",GENERIC_READ|DELETE,0,NULL,OPEN_EXISTING,FILE_FLAG_DELETE_ON_CLOSE,NULL);
+              if(file==INVALID_HANDLE_VALUE) return 1;
+              DWORD n=GetFileSize(file,NULL), got=0;
+              HGLOBAL mem=(n && !(n%2) && n<=2097152)?GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT,n+2):NULL;
+              void *p=mem?GlobalLock(mem):NULL;
+              BOOL ok=p && ReadFile(file,p,n,&got,NULL) && got==n;
+              if(p) GlobalUnlock(mem);
+              CloseHandle(file);
+              if(!ok){if(mem) GlobalFree(mem); return 2;}
+              HWND owner=CreateWindowW(L"STATIC",L"",WS_POPUP,0,0,1,1,NULL,NULL,app,NULL);
+              if(owner){
+                  for(int i=0;i<40;i++){
+                      if(OpenClipboard(owner)){
+                          if(EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,mem)) mem=NULL;
+                          CloseClipboard(); break;
+                      }
+                      Sleep(25);
+                  }
+                  DestroyWindow(owner);
+              }
+              if(mem){GlobalFree(mem); MessageBoxW(NULL,L"Clipboard write failed",L"FA Clipboard",MB_OK); return 3;}
+              return 0;
+          }
+          C
+          x86_64-w64-mingw32-gcc-posix -Os -s -mwindows /tmp/fa.c -o app/src/main/assets/faclip.exe -luser32
+      - name: Apply Unicode clipboard patch
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(file, old, new):
+              p = Path(file)
+              s = p.read_text()
+              assert old in s, file
+              p.write_text(s.replace(old,new))
+          base = 'app/src/main/java/com/winlator/'
+          activity = base+'XServerDisplayActivity.java'
+          marker = 'Menu menu = navigationView.getMenu();'
+          patch(activity, marker, marker + '''
+                  menu.add(Menu.NONE, 0x00fa0101, Menu.NONE, "Sync Android Clipboard").setOnMenuItemClickListener(item -> {
+                      drawerLayout.closeDrawers();
+                      ClipboardManager cm = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                      syncFaClipboard(cm.getPrimaryClip(), true);
+                      return true;
+                  });''')
+          patch(activity, 'winHandler.setClipboardData(primaryClip.getItemAt(0).getText().toString());', 'syncFaClipboard(primaryClip, false);')
+          marker = '    @Override\n    public void onResume() {'
+          patch(activity, marker, r'''    private void syncFaClipboard(ClipData clip, boolean manual) {
+                  CharSequence raw = clip == null || clip.getItemCount()==0 ? null : clip.getItemAt(0).getText();
+                  String msg = "No clipboard text";
+                  if (raw != null && raw.length()>0 && rootFS != null) {
+                      byte[] bytes = raw.toString().replace("\r\n","\n").replace('\r','\n').replace("\n","\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+                      if (bytes.length>2097152) msg="Text too long";
+                      else try {
+                          File dir = new File(rootFS.getRootDir(), RootFS.WINEPREFIX+"/drive_c");
+                          if (!dir.isDirectory()) return;
+                          File exe = File.createTempFile("faclip", ".part", dir);
+                          try (java.io.InputStream in=getAssets().open("faclip.exe"); java.io.FileOutputStream out=new java.io.FileOutputStream(exe)) {
+                              byte[] buf=new byte[8192]; int count;
+                              while ((count=in.read(buf))!=-1) out.write(buf,0,count);
+                          }
+                          if (!exe.renameTo(new File(dir,"faclip.exe"))) throw new java.io.IOException("exe");
+                          File tmp=File.createTempFile("fatext", ".part",dir);
+                          try (java.io.FileOutputStream out=new java.io.FileOutputStream(tmp)) {out.write(bytes);}
+                          if (!tmp.renameTo(new File(dir,"fa-in.tmp"))) {tmp.delete(); throw new java.io.IOException("text");}
+                          winHandler.exec("C:\\faclip.exe", "");
+                          msg="Clipboard sync requested";
+                      } catch (java.io.IOException ex) {msg="Clipboard error: "+ex.getMessage();}
+                  }
+                  if(manual) android.widget.Toast.makeText(this,msg,android.widget.Toast.LENGTH_SHORT).show();
+              }
+
+          ''' + marker)
+          PY
+      - name: Build Winlator Clipboard APK
+        run: |
+          printf '\nandroid { androidResources { noCompress += ["tzst"] } }\n' >> app/build.gradle
+          bash gradlew :app:assembleDebug --no-daemon --stacktrace --max-workers=2 -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep "^package: name='com.winlator'" info.txt
+          cp "$apk" Winlator-Clipboard.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-Clipboard
+          path: Winlator-Clipboard.apk
+          if-no-files-found: error
