@@ -1,0 +1,83 @@
+name: Winlator FA Trace
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator-app
+          ref: 6179f856dc9b16f6c632e4d9ca2691180af0d181
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;34.0.0' 'ndk;24.0.8215888' 'cmake;3.22.1'
+      - name: Separate test package
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def patch(file, old, new):
+              p = Path(file)
+              s = p.read_text()
+              assert old in s, file
+              p.write_text(s.replace(old,new))
+          base = 'app/src/main/java/com/winlator/'
+          helper = base+'core/ProcessHelper.java'
+          guest = base+'xenvironment/components/GuestProgramLauncherComponent.java'
+          marker = 'private static final ArrayList<Callback<String>> debugCallbacks'
+          patch(helper, marker, '''public static final StringBuffer report = new StringBuffer();
+              public static void trace(String text) { report.append(text + "\\n"); }
+              ''' + marker)
+          patch(guest, '            extractBox64File();', '''            ProcessHelper.trace("Guest start");
+                      extractBox64File();
+                      ProcessHelper.trace("Extraction step finished");''')
+          patch(guest, 'return ProcessHelper.exec(command', '''File box = new File(rootDir, "usr/local/bin/box64");
+                  ProcessHelper.trace("Box64 bytes=" + box.length() + " executable=" + box.canExecute());
+                  ProcessHelper.trace("Wine path=" + rootFS.getWinePath());
+                  return ProcessHelper.exec(command''')
+          marker = 'java.lang.Process process = processBuilder.start();'
+          patch(helper, marker, '''trace("Starting " + processBuilder.command().get(0));
+                      ''' + marker + '''
+                      trace("Process started");''')
+          patch(helper, 'catch (Exception e) {}\n        return pid;', 'catch (Exception e) {trace(e.toString());}\n        return pid;')
+          patch(helper, 'int status = process.waitFor();', 'int status = process.waitFor(); trace("Exit=" + status);')
+          activity = base+'XServerDisplayActivity.java'
+          patch(activity, 'boolean enableLogs = preferences.getBoolean', 'boolean enableLogs = true || preferences.getBoolean')
+          marker = 'preloaderDialog.show(R.string.starting_up);'
+          patch(activity, marker, marker + '''
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                      if (!isFinishing() && !isDestroyed() && preloaderDialog.isShowing()) {
+                          preloaderDialog.closeOnUiThread();
+                          new android.app.AlertDialog.Builder(this).setTitle("Startup trace").setMessage((environment == null ? "No environment" : "Environment created") + "\\n" + ProcessHelper.report.toString()).setPositiveButton("OK", null).show();
+                      }
+                  }, 45000);''')
+          patch('app/build.gradle', "applicationId 'com.winlator'", "applicationId 'com.winlator.fatrace'")
+          patch('app/src/main/AndroidManifest.xml','com.winlator.FileProvider','${applicationId}.FileProvider')
+          for p in Path('app/src/main/java').rglob('*.java'):
+              if '"com.winlator.FileProvider"' in p.read_text():
+                  patch(p,'"com.winlator.FileProvider"','"com.winlator.fatrace.FileProvider"')
+          for p in Path('app/src/main/res').glob('values*/strings.xml'):
+              if 'name="app_name">Winlator<' in p.read_text():
+                  patch(p,'name="app_name">Winlator<','name="app_name">Winlator FA Trace<')
+          PY
+      - run: bash gradlew :app:assembleDebug --no-daemon --stacktrace
+      - name: Verify APK
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify "$apk"
+          "$tools/aapt" dump badging "$apk" > info.txt
+          grep "^package: name='com.winlator.fatrace'" info.txt
+          cp "$apk" Winlator-FA-Trace.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-FA-Trace
+          path: Winlator-FA-Trace.apk
+          if-no-files-found: error
